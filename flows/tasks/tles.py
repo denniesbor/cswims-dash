@@ -2,10 +2,11 @@
 Role: Prefect flow for Space-Track TLE refresh.
 Author: Dennies Bor
 Description:
-    Wraps cswim_api.tle_refresh.run as a Prefect flow. Scheduled every
-    12 hours. Fetches latest TLEs for all satellites in our catalog and
-    upserts into the tles table. Retries twice on failure with 5-minute
-    delay to ride out transient Space-Track issues.
+    Wraps cswim_api.tle_refresh.run as a Prefect flow. Scheduled twice
+    daily off the top of the hour. No retries: a transient space-track
+    failure is logged and the next scheduled run picks up the gap via
+    the epoch-filtered query. This complies with space-track's API
+    usage policy of at most one GP request per scheduled run.
 """
 
 import asyncio
@@ -17,8 +18,7 @@ from cswim_api import tle_refresh
 
 @flow(
     name="refresh-tles",
-    retries=2,
-    retry_delay_seconds=300,
+    retries=0,
     log_prints=True,
 )
 def refresh_tles_flow() -> dict:

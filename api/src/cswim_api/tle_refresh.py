@@ -2,30 +2,28 @@
 Role: Fetch latest TLEs from Space-Track for satellites in our catalog.
 Author: Dennies Bor
 Description:
-    Pulls the active GP element set in chunks via the spacetrack library,
-    parses each TLE, filters to NORAD IDs present in the satellites table,
-    and upserts into the tles table. Uses the chunked-with-binary-split
-    pattern from the C-SWIM pipeline's dl_tles.py for resilience to
-    Space-Track choking on specific IDs. One latest TLE per satellite;
-    re-running overwrites by primary key.
+    Single epoch-filtered query per scheduled run. Pulls only GP elements
+    with EPOCH > last successful fetch, filters to NORAD IDs in our
+    catalog, and upserts. No in-run retries or binary splits: on failure,
+    skip and let the next scheduled run cover the gap. This complies with
+    space-track's API usage policy by guaranteeing at most one GP request
+    per scheduled run.
 """
 
 import asyncio
 import os
-import time
 from datetime import datetime, timedelta, timezone
 
 from spacetrack import SpaceTrackClient
+from spacetrack import operators as op
 from sqlalchemy import select, text
 
 from cswim_api.db import session_scope
 from cswim_api.models import Satellite
 
 
-CHUNK_SIZE = 200
-DELAY_SEC = 1.0
-MAX_RETRIES = 2
-RETRY_DELAY = 30.0
+# Used only on first run when we have no last_fetch timestamp.
+COLD_START_LOOKBACK = timedelta(days=7)
 
 
 def _credentials() -> tuple[str, str]:
@@ -36,56 +34,11 @@ def _credentials() -> tuple[str, str]:
     return user, pw
 
 
-def _fetch_chunk(ids: list[int], st: SpaceTrackClient) -> str:
-    try:
-        return (
-            st.gp(
-                norad_cat_id=",".join(str(i) for i in ids),
-                decay_date="null-val",
-                orderby="norad_cat_id",
-                format="tle",
-            )
-            or ""
-        )
-    except Exception as e:
-        print(f"fetch error: {e}")
-        return ""
-
-
-def _process_chunk(ids: list[int], st: SpaceTrackClient) -> str:
-    if not ids:
-        return ""
-    if len(ids) == 1:
-        for _ in range(MAX_RETRIES + 1):
-            result = _fetch_chunk(ids, st)
-            if result.strip():
-                return result
-            time.sleep(RETRY_DELAY)
-        print(f"failed id: {ids[0]}")
-        return ""
-
-    result = _fetch_chunk(ids, st)
-    if result.strip():
-        return result
-    time.sleep(RETRY_DELAY)
-    result = _fetch_chunk(ids, st)
-    if result.strip():
-        return result
-
-    mid = len(ids) // 2
-    time.sleep(DELAY_SEC)
-    left = _process_chunk(ids[:mid], st)
-    time.sleep(DELAY_SEC)
-    right = _process_chunk(ids[mid:], st)
-    return (left or "") + "\n" + (right or "")
-
-
 def _parse_tle_block(text_block: str) -> list[dict]:
     lines = [ln.rstrip() for ln in text_block.splitlines() if ln.strip()]
     rows = []
     for i in range(0, len(lines) - 1, 2):
-        l1 = lines[i]
-        l2 = lines[i + 1]
+        l1, l2 = lines[i], lines[i + 1]
         if not l1.startswith("1 ") or not l2.startswith("2 "):
             continue
         try:
@@ -97,7 +50,7 @@ def _parse_tle_block(text_block: str) -> list[dict]:
         except (ValueError, IndexError):
             continue
         rows.append({"norad_id": norad_id, "epoch": epoch, "line1": l1, "line2": l2})
-    # latest per satellite
+
     latest: dict[int, dict] = {}
     for row in rows:
         prev = latest.get(row["norad_id"])
@@ -112,28 +65,45 @@ async def _known_norad_ids() -> set[int]:
         return set(result.scalars().all())
 
 
+async def _last_fetch_epoch() -> datetime | None:
+    async with session_scope() as session:
+        result = await session.execute(text("SELECT max(epoch) FROM tles"))
+        return result.scalar()
+
+
 async def run() -> dict:
     known = await _known_norad_ids()
+    if not known:
+        return {"fetched": 0, "stored": 0, "skipped": "empty catalog"}
+
     user, pw = _credentials()
     st = SpaceTrackClient(identity=user, password=pw)
 
-    ids_sorted = sorted(known)
-    chunks = [ids_sorted[i : i + CHUNK_SIZE] for i in range(0, len(ids_sorted), CHUNK_SIZE)]
+    last_epoch = await _last_fetch_epoch()
+    since = last_epoch or (datetime.now(timezone.utc) - COLD_START_LOOKBACK)
+    since_iso = since.strftime("%Y-%m-%d %H:%M:%S")
 
-    all_text = []
-    for idx, chunk in enumerate(chunks, 1):
-        print(f"chunk {idx}/{len(chunks)} ({len(chunk)} ids)")
-        all_text.append(_process_chunk(chunk, st))
-        time.sleep(DELAY_SEC)
+    print(f"querying space-track for EPOCH > {since_iso}, catalog={len(known)} sats")
 
-    tles = _parse_tle_block("\n".join(all_text))
+    # Single request. No retries, no chunking, no binary split.
+    # If this fails, we log and exit cleanly. Next scheduled run picks up the gap
+    # via the same EPOCH > last_max query.
+    try:
+        raw = st.gp(
+            epoch=op.greater_than(since_iso),
+            decay_date="null-val",
+            orderby="norad_cat_id,epoch",
+            format="tle",
+        ) or ""
+    except Exception as e:
+        print(f"space-track query failed, will retry on next schedule: {e}")
+        return {"fetched": 0, "stored": 0, "error": str(e)}
+
+    tles = _parse_tle_block(raw)
     in_catalog = [t for t in tles if t["norad_id"] in known]
     unknown = len(tles) - len(in_catalog)
 
-    rows = [
-        {**t, "object_name": None, "source": "SPACETRACK"}
-        for t in in_catalog
-    ]
+    rows = [{**t, "object_name": None, "source": "SPACETRACK"} for t in in_catalog]
 
     async with session_scope() as session:
         if rows:
@@ -152,7 +122,12 @@ async def run() -> dict:
                 rows,
             )
 
-    return {"fetched": len(tles), "stored": len(rows), "unknown_skipped": unknown}
+    return {
+        "fetched": len(tles),
+        "stored": len(rows),
+        "unknown_skipped": unknown,
+        "since": since_iso,
+    }
 
 
 if __name__ == "__main__":

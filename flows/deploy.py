@@ -4,9 +4,11 @@ Author: Dennies Bor
 Description:
     Run by the prefect-init container on each `docker compose up`. Creates
     or updates the work pool and registers all deployments with their
-    cron schedules. Schedules are staggered: TLE refresh at minute 0 of
-    every 12th hour, trajectory generation at minute 5, cleanup hourly
-    at minute 30, live refresh every 5 minutes.
+    cron schedules. All schedules deliberately avoid minute :00 to stay
+    off space-track's heavy-load window. TLE refresh runs at 04:37 and
+    16:37 UTC, trajectory generation 15 minutes after each TLE refresh
+    so SGP4 reads fresh elements, cleanup hourly at :23, live refresh
+    every 5 minutes offset by 2 so no run lands on :00.
 """
 
 import sys
@@ -28,22 +30,22 @@ from tasks.trajectories import (
 def main() -> None:
     live = refresh_live_flow.to_deployment(
         name="every-5-min",
-        schedule=CronSchedule(cron="*/5 * * * *", timezone="UTC"),
+        schedule=CronSchedule(cron="2-59/5 * * * *", timezone="UTC"),
     )
 
     tles = refresh_tles_flow.to_deployment(
-        name="every-12-hours",
-        schedule=CronSchedule(cron="0 0,12 * * *", timezone="UTC"),
+        name="twice-daily",
+        schedule=CronSchedule(cron="37 4,16 * * *", timezone="UTC"),
     )
 
     trajectories = propagate_trajectories_flow.to_deployment(
-        name="every-12-hours-offset",
-        schedule=CronSchedule(cron="5 0,12 * * *", timezone="UTC"),
+        name="twice-daily-offset",
+        schedule=CronSchedule(cron="52 4,16 * * *", timezone="UTC"),
     )
 
     cleanup = cleanup_trajectories_flow.to_deployment(
         name="hourly",
-        schedule=CronSchedule(cron="30 * * * *", timezone="UTC"),
+        schedule=CronSchedule(cron="23 * * * *", timezone="UTC"),
     )
 
     serve(live, tles, trajectories, cleanup, limit=2)
